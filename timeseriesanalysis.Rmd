@@ -1,0 +1,492 @@
+---
+output:
+  pdf_document: default
+  html_document: default
+---
+```{r}
+#bibliotecas
+library(quantmod)
+library(fBasics)
+library(tseries)
+library(dplyr)
+library(tibble)
+library(vars)
+library(MTS)
+library(rmgarch)
+library(urca)           #testes de cointegração
+library(fExtremes)      #EVT
+library(PerformanceAnalytics) #métricas de portfólio
+```
+# Introdução
+
+Entre o início de 2023 e 2026, o mercado financeiro foi fortemente marcado pelo boom da IA Generativa. Nesse cenário, o setor de semicondutores ganhou grande destaque, com a NVIDIA se consolidando como a líder absoluta do mercado e a AMD se posicionando como sua principal concorrente. Apesar de compartilharem uma forte tendência macroeconômica de alta, essas ações apresentam um comportamento altamente volátil, reagindo de forma intensa a notícias do setor e inovações tecnológicas.
+
+Modelar o risco e prever o comportamento desses ativos é um desafio. Abordagens de modelagem tradicionais costumam assumir que a volatilidade é constante no tempo e que os retornos seguem uma distribuição Normal. No entanto, na prática, agrupamentos de volatilidade (clusters) e "caudas pesadas" — ou seja, dias de quedas extremas ocorrem com muito mais frequência do que os modelos básicos preveem.
+
+Modelos lineares simples não conseguem acompanhar as mudanças bruscas de preço que caracterizam a AMD e a NVIDIA. Portanto, esta análise tem como objetivo construir um modelo de risco dinâmico para o par NVIDIA-AMD, utilizando técnicas avançadas de séries temporais para capturar o verdadeiro comportamento desses ativos. 
+
+A análise será destrinchada nos seguintes passos:
+
+- Relação de Longo Prazo: Uso de testes de Cointegração e modelo VECM para capturar o equilíbrio histórico entre as duas empresas, separando a tendência macroeconômica dos choques diários.
+
+- Volatilidade Dinâmica: Aplicação de um modelo DCC-GARCH para medir como o risco de cada ação e a correlação entre elas variam ao longo do tempo.
+
+- Risco Extremo: Uso da Teoria dos Valores Extremos (EVT) para calcular um Value at Risk (VaR) dinâmico, focado em proteger a carteira.
+
+- Aplicação e Backtest: Otimização de um portfólio de mínima variância com base nos resultados e realização de um backtest para demonstrar como modelos tradicionais (VAR simples) falham ao prever a trajetória de ativos de alto risco como a AMD.
+
+\\
+
+## Extração dos dados
+
+```{r}
+getSymbols(c('NVDA','AMD'), from = "2023-01-01", to = "2026-02-20", src = "yahoo")
+
+# Log-retornos
+nvda_rtn <- diff(log(Ad(NVDA)))[-1]
+amd_rtn <- diff(log(Ad(AMD)))[-1]
+
+data_rtn <- merge(nvda_rtn, amd_rtn)
+colnames(data_rtn) <- c("NVIDIA", "AMD")
+```
+
+```{r}
+plot(Ad(NVDA), main = "Preço Ajustado: NVIDIA", col = "darkgreen", ylab = "USD")
+```
+Com o domínio quase absoluto no fornecimento de chips de altíssimo desempenho (como as arquiteturas H100 e Blackwell) essenciais para o treinamento de modelos de linguagem (LLMs), a NVIDIA viu seu valor de mercado se multiplicar. O gráfico reflete diretamente esse fenômeno estrutural: uma valorização explosiva que salta da faixa de US$ 15 no início de 2023 para picos acima de 200 dólares no fim de 2025 e início de 2026.
+
+Séries temporais apresentam algumas características estruturais relevantes, entre elas temos a tendência e a sazonalidade. A tendência se caracteriza pelo "rumo" que a linha toma a longo prazo. Nota-se que a NVDA possui clara tendência crescente, que torna a série não-estacionária ao longo do tempo.
+```{r}
+adf.test(Ad(NVDA))
+```
+O p-valor de 0.3413 comprova que o preço da ação é uma série integrada de ordem 1, ou seja, $I(1)$. Em teoria, uma primeira diferenciação seria suficiente para tornar a série estacionária e permitir a modelagem via família ARIMA tradicional.
+
+```{r}
+difnvda <- diff(Ad(NVDA))
+adf.test(difnvda[-1])
+```
+Note que a série rejeita a hipotese nula de existência de raiz unitária, comprovando a sua estacionariedade. Mais abaixo, observaremos os log-retornos.
+
+```{r}
+plot(Ad(AMD), main = "Preço Ajustado: AMD", col = "darkred", ylab = "USD")
+```
+A AMD posicionou-se estrategicamente como a principal rival da NVIDIA no setor, buscando quebrar o monopólio de hardware com seus aceleradores MI300X. O gráfico ilustra perfeitamente sua posição: a AMD surfa na mesma macrotendência de alta do setor (saindo da faixa de US$ 70 no início de 2023 para picos acima de 250 dólares no final de 2025), mas seu caminho é muito mais turbulento.
+
+```{r}
+adf.test(Ad(AMD))
+```
+De forma similar, uma forte tendência crescente é observada na série dos ativos da AMD. 
+
+### Log-Retornos
+
+Para fins financeiros, aplicamos a primeira diferença no logaritmo dos preços, extraindo assim os log-retornos contínuos da série:
+```{r}
+# Retornos 
+plot(data_rtn$NVIDIA, main = "Log-Retornos: NVIDIA", col = "darkgreen", ylab = "Retorno")
+```
+A inspeção visual do gráfico revela que, embora a média seja estacionária (orbitando em torno de zero), a série exibe agrupamentos de volatilidade. Essa notória heterocedasticidade condicional viola a premissa de variância constante exigida por modelos lineares, tornando a modelagem ARIMA inadequada para a gestão de risco e justificando o avanço para modelagens mais avançadas, como o GARCH.
+
+
+```{r}
+plot(data_rtn$AMD, main = "Log-Retornos: AMD", col = "darkred", ylab = "Retorno")
+```
+Os log-retornos da AMD também apresentam grande volatilidade, apresentando altas de ~20% em um unico dia, caracteristico do setor.
+
+### Medidas resumo.
+
+```{r}
+stats_nvda <- basicStats(data_rtn$NVIDIA)[c("Mean", "Stdev", "Skewness", "Kurtosis"),]
+stats_amd <- basicStats(data_rtn$AMD)[c("Mean", "Stdev", "Skewness", "Kurtosis"),]
+
+summary_stats <- data.frame(
+  Metrica = c("Média Diária", "Volatilidade (Desvio Padrão)", "Assimetria", "Curtose"),
+  NVIDIA = as.numeric(stats_nvda),
+  AMD = as.numeric(stats_amd)
+)
+summary_stats
+```
+
+As estatisticas resumo revelam que a NVIDIA apresenta um retorno médio diário de aproximadamente 0.33%, mais que o dobro do retorno médio da AMD, que ficou em torno de 0.15%. Curiosamente, a AMD apresenta uma volatilidade maior que a NVIDIA (3.31% contra 3.09% ao dia, evidenciado no desvio padrão). Isso consolida a narrativa visual: a AMD atua como uma "desafiante" de altíssimo risco, entregando maior turbulência diária, mas com um prêmio de risco histórico inferior ao da líder hegemônica do setor.
+
+Ambas as empresas apresentam assimetria positiva (NVIDIA: 0.41; AMD: 0.38). Isso captura o "hype" da Inteligencia Artificial, que traduz em alta volatilidade e forte tendência de crescimento.
+
+A curtose é o indicador mais crítico desta tabela. Uma distribuição Normal perfeita possui curtose igual a 3. Nossos dados apresentam valores extremos de 6.58 (NVIDIA) e 6.00 (AMD), caracteristicas de uma distribuição de probabilidade [i]leptocurtica[/i], com retornos mais extremos. 
+
+
+### Teste de Estacionariedade (Dickey-Fuller Aumentado - ADF)
+
+O teste é necessário para modelagem VAR/GARCH. A hipótese nula é que a série possui raiz unitária (é estacionária)
+
+```{r}
+
+adf_nvda <- adf.test(coredata(data_rtn$NVIDIA))
+adf_amd <- adf.test(coredata(data_rtn$AMD))
+
+print(paste("NVIDIA p-value:", round(adf_nvda$p.value, 4)))
+print(paste("AMD p-value:", round(adf_amd$p.value, 4)))
+```
+ambos os retornos são estacionários, como esperado.
+
+### Teste Formal de Efeito ARCH (Volatilidade Agrupada)
+
+Testamos os retornos ao quadrado para ver se a volatilidade de hoje depende da de ontem.
+
+```{r}
+
+acf(coredata(data_rtn$NVIDIA)^2, lag.max = 20, main = "ACF: Retornos Quadrados (NVIDIA)")
+acf(coredata(data_rtn$AMD)^2, lag.max = 20, main = "ACF: Retornos Quadrados (AMD)")
+
+box_nvda_1 <- Box.test(coredata(data_rtn$NVIDIA)^2, lag = 1, type = "Ljung-Box")
+box_nvda_5 <- Box.test(coredata(data_rtn$NVIDIA)^2, lag = 4, type = "Ljung-Box")
+
+# AMD
+box_amd_1 <- Box.test(coredata(data_rtn$AMD)^2, lag = 2, type = "Ljung-Box")
+box_amd_5 <- Box.test(coredata(data_rtn$AMD)^2, lag = 4, type = "Ljung-Box")
+
+cat("NVIDIA p-values | Lag 1:", round(box_nvda_1$p.value, 4), "| Lag 5:", round(box_nvda_5$p.value, 4), "\n")
+cat("AMD p-values    | Lag 1:", round(box_amd_1$p.value, 4), "| Lag 5:", round(box_amd_5$p.value, 4), "\n")
+```
+A AMD apresenta forte evidência de efeito ARCH no curtoprazo, indicando que períodos de alta volatilidade tendem a se prolongar e afetar os lags seguintes. A NVIDIA, por outro lado, demonstra maior eficiência em absorver os choques de informação rapidamente, não apresentando uma persistência de risco tão evidente nestes primeiros testes. Como focaremos numa modelagem conjunta, e ambas as séries apresentam grande volatilidade, a utilização de um modelo de risco dinâmico, como o GARCH multivariado, continua sendo metodologicamente válida, garantindo que não subestimaremos o risco conjunto da carteira, acomodando adequadamente a alta instabilidade peculiar da AMD.
+
+
+# Cointegração
+
+Dizemos que duas séries $I(1)$ são cointegradas quando existe uma combinação linear entre elas que resulta em uma série estacionária ($I(0)$). Em termos práticos, significa que, embora os preços de duas empresas possam se afastar no curto prazo devido a ruídos de mercado, existe uma força econômica fundamental (como o boom do setor de IA) que age como um "elástico", forçando os ativos a retornarem a um equilíbrio de longo prazo. O Teste de Johansen averigua estatisticamente essa premissa calculando a estatística do traço (trace statistic), que testa de forma sequencial quantas relações de equilíbrio (vetores de cointegração) existem no sistema.
+
+Caso exista cointegração, um modelo VECM será melhor que um simples VAR.
+
+```{r}
+
+log_prices <- merge(log(Ad(NVDA)), log(Ad(AMD)))
+log_prices <- log_prices[complete.cases(log_prices)]
+
+# Teste de Johansen para cointegração
+# Type="trace", ecDET="const" (intercept in cointegration)
+johansen_test <- ca.jo(log_prices, type="trace", K=2, ecdet="const", spec="transitory")
+summary(johansen_test)
+```
+
+A execução do teste de Johansen refutou a suposição de que os ativos caminham de forma totalmente independente no longo prazo. Na primeira etapa do teste, a hipótese nula de que não existe nenhuma relação de cointegração ($r = 0$) foi rejeitada ao nível de 5% de significância, visto que a estatística do teste (22.03) superou o valor crítico (19.96). Na sequência, testou-se a hipótese de haver no máximo uma relação de cointegração ($r \le 1$). Neste caso, a estatística (3.37) não superou o valor crítico (9.24), levando-nos a não rejeitar a hipótese nula. Portanto, existe exatamente 1 vetor de cointegração ($r = 1$) ligando os preços da NVIDIA e da AMD.
+
+A confirmação da cointegração invalida o uso de um modelo VAR simples sobre os retornos para a análise da média condicional, pois este sofreria de viés de omissão de variável. Portanto, a modelagem exige a utilização de um Modelo de Correção de Erros Vetorial (VECM), que é capaz de isolar os choques puros de curto prazo e, consequentemente, extrair resíduos limpos para a posterior modelagem da volatilidade via DCC-GARCH.
+
+## VECM
+
+Como encontramos uma relação de cointegração (r=1), utilizaremos o VECM.
+
+O VECM é uma extensão do modelo VAR que atua em duas frentes simultâneas:
+
+Dinâmica de Curto Prazo: Captura como os log-retornos de uma ação impactam a outra em um horizonte imediato.
+
+Ajuste de Longo Prazo: Funciona como uma espécie de "rebound". Quando os preços da NVIDIA e da AMD se distanciam excessivamente de sua proporção histórica, o VECM mede a velocidade com que o mercado corrige essa anomalia, "puxando" as cotações de volta para o equilíbrio de longo prazo.
+
+A principal exigência metodológica desta etapa é que o modelo consiga explicar toda a dinâmica linear de interdependência entre as ações, deixando como resíduo apenas os "choques puros", que devem ser livres de autocorrelação.
+
+```{r}
+#não conheço esse modelo em detalhes.
+
+# --- STEP 2: SYSTEM DYNAMICS (VECM) ---
+# Since we found 1 cointegration relationship (r=1), we use a VECM.
+# This captures the "error correction" mechanism: if NVDA gets too expensive relative to AMD,
+# the model predicts a pullback to restore equilibrium.
+
+# 1. Estimate the VECM
+# We use the 'vec2var' wrapper which is very convenient.
+# It estimates the VECM and instantly converts it to a VAR form for forecasting.
+# r = 1 (Rank from your Johansen test)
+# lag = 2 (Standard for daily data, you can increase to 3 or 4 if needed)
+vecm_model <- vec2var(johansen_test, r = 1)
+
+# 2. Diagnose the Model
+# Serial Correlation in Residuals
+serial_test <- serial.test(vecm_model, lags.pt = 10, type = "PT.asymptotic")
+print(serial_test)
+```
+
+Aplicando o teste Portmanteau aos resíduos do modelo, o p-valor resultante de 0.834 nos leva a não rejeitar a hipótese nula de ausência de autocorrelação serial. Isso significa que o VECM capturou a dependência linear entre as médias de NVDA e AMD. Os resíduos extraídos são "ruídos brancos" em sua média, o que valida a nossa extração de choques puros.
+
+O Teste Portmanteau:
+Na literatura econométrica moderna multivariada, a versão mais utilizada é o teste de Hosking (1980) ou a extensão multivariada de Ljung-Box, que avalia a significância conjunta das matrizes de autocorrelação cruzada dos resíduos até uma determinada defasagem $h$.
+Hipóteses do Teste:
+($H_0$): $\rho_1 = \rho_2 = \dots = \rho_h = 0$. (Os resíduos são independentes e identicamente distribuídos; não há autocorrelação serial conjunta até a defasagem $h$).
+Hipótese Alternativa ($H_1$): Existe pelo menos um $\rho_k \neq 0$ para $k \in \{1, \dots, h\}$. (O modelo falhou em capturar toda a dinâmica linear, restando informação previsível nos resíduos).
+
+A Estatística de Teste:
+A intuição matemática do teste Portmanteau eleva ao quadrado e soma as correlações dos resíduos para várias defasagens. A estatística multivariada $Q$ é calculada, de forma simplificada, como:$$Q_h = n^2 \sum_{k=1}^{h} \frac{1}{n-k} \text{tr}(\hat{C}_k^T \hat{C}_0^{-1} \hat{C}_k \hat{C}_0^{-1})$$Onde:$n$ é o tamanho da amostra.$h$ é o número máximo de defasagens (lags) testadas.$\hat{C}_k$ é a matriz de autocovariância amostral dos resíduos no lag $k$.$\text{tr}(\dots)$ representa o traço da matriz.Sob a hipótese nula de que o modelo está correto, a estatística $Q_h$ segue uma distribuição Qui-quadrado ($\chi^2$) com graus de liberdade ajustados pelo número de parâmetros estimados no VECM.
+
+Critério de Decisão e Aplicação Prática:
+Diferente da maioria dos testes estatísticos clássicos, nós desejamos falhar em rejeitar a $H_0$.
+
+Resultado:
+No diagnóstico do nosso modelo VECM, o Teste Portmanteau multivariado retornou uma estatística $\chi^2 = 26.042$ com $34$ graus de liberdade, resultando em um p-valor de 0.834. Como $0.834 \gg 0.05$, falhamos em rejeitar a hipótese nula.
+
+```{r}
+
+# 3. Extract Residuals for GARCH
+# These residuals represent the "shocks" after accounting for the long-term trend.
+# They are cleaner than raw returns for volatility modeling.
+vecm_resid <- residuals(vecm_model)
+plot(vecm_resid)
+# 4. Variance Decomposition (FEV Variance Decomposition)
+# Measures how much of the variance in NVDA is explained by shocks to AMD over 10 days.
+fevd_res <- fevd(vecm_model, n.ahead = 10)
+plot(fevd_res) # Generates visual decomposition
+fevd_res
+
+```
+
+A análise da Decomposição da Variância (FEVD) para uma janela de 10 dias nos mostra a hierarquia do setor:
+
+A variância da NVIDIA é quase inteiramente autoexplicativa. Ao longo de todos os 10 dias de projeção, mais de 99.5% de seus movimentos são explicados por seus próprios choques, com a AMD exercendo uma influência praticamente nula (abaixo de 0.5%). A NVIDIA atua como uma variável fortemente exógena neste sistema; ela dita o próprio ritmo com base em fatores macroeconômicos e fundamentos próprios. O cenário se inverte drasticamente para a AMD. Logo no primeiro dia, aproximadamente 35.8% da variância (risco e incerteza) da AMD é, na verdade, causada por choques originados na NVIDIA. Ao longo de 10 dias, essa influência se estabiliza na casa dos 32.7%. 
+
+# DCC - GARCH
+
+Após o VECM filtrar a previsibilidade linear da série, seus resíduos (os "choques") ainda apresentam agrupamentos de volatilidade e caudas pesadas. Além disso, para gerir o risco de um portfólio, assumir uma correlação estática entre os ativos é errôneo. Na prática, as correlações são dinâmicas e tendem a disparar durante crises. Para capturar essa complexidade, aplicamos o modelo DCC-GARCH (Dynamic Conditional Correlation), que modela o risco em duas etapas integradas:
+Risco Individual: Aplica-se um modelo GARCH tradicional aos resíduos de cada ativo para capturar as suas variâncias diárias isoladas.
+Risco Conjunto: Utiliza-se os resíduos padronizados da primeira etapa para estimar uma matriz de correlação que se ajusta a cada lag. 
+Matematicamente, a matriz de covariância condicional multivariada ($H_t$) é decomposta como:$$H_t = D_t R_t D_t$$ Onde $D_t$ é a matriz diagonal com os desvios padrões individuais (extraídos na etapa 1) e $R_t$ é a matriz de correlação dinâmica.
+Para acomodar a alta frequência de eventos extremos observada na AMD e na NVIDIA, o modelo assume uma distribuição multivariada t-Student. Essa escolha evita a subestimação do risco nas caudas, garantindo cálculos de Value at Risk (VaR) para a posterior otimização da carteira.
+
+```{r}
+
+uspec <- ugarchspec(variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+                    mean.model = list(armaOrder = c(0, 0), include.mean = FALSE), # Média modelada no VECM
+                    distribution.model = "std") 
+
+# Replica pra ambos os ativos
+multispec <- multispec(replicate(2, uspec))
+
+# DCC 
+dccspec <- dccspec(multispec, dccOrder = c(1, 1), model = "DCC", distribution = "mvt")
+
+# modelo nos residuos
+fit_dcc <- dccfit(dccspec, data = vecm_resid)
+print(fit_dcc)
+
+# Plotar correlação dinamica
+plot(fit_dcc, which = 4)
+
+#codigo gerado para arrumar as datas no plot, caso ele as perca, como ocorreu na primeira vez:
+
+# 1. Get the original dates from your data
+# We use tail() to match the length because the VECM uses up the first few days for lags
+dates_vecm <- tail(index(data_rtn), nrow(vecm_resid))
+
+# 2. Convert the plain matrix to an xts object with real dates
+vecm_resid_xts <- xts(vecm_resid, order.by = dates_vecm)
+
+# 3. Now run the fit using the XT object instead of the plain matrix
+fit_dcc <- dccfit(dccspec, data = vecm_resid_xts)
+
+# Now when you plot, the dates will be 2023-2026
+plot(fit_dcc, which = 4)
+
+```
+A estimação do modelo DCC-GARCH(1,1) com distribuição multivariada t-Student revelou dinâmicas cruciais sobre o risco deste duopólio tecnológico. Na primeira etapa do modelo, os parâmetros que medem a reação aos choques recentes ($\alpha_1$) e a memória da volatilidade ($\beta_1$) mostraram-se estatisticamente significantes para ambas as empresas. Destaca-se a forte persistência do risco, especialmente na NVIDIA, e a confirmação inegável de caudas pesadas (leptokurtose) em ambas as séries. Os parâmetros de forma (shape), que estimam os graus de liberdade da distribuição, retornaram valores baixíssimos (5.29 para a NVIDIA e alarmantes 3.87 para a AMD). Isso comprova matematicamente a alta probabilidade de ocorrência de choques extremos de rentabilidade, o que justifica o abandono da distribuição Normal clássica em favor da t-Student.
+O verdadeiro poder do modelo, contudo, reside na sua estimação conjunta. Os parâmetros que capturam a evolução da matriz de risco, $\alpha_{DCC}$ (0.040) e $\beta_{DCC}$ (0.929), apresentaram p-valores virtualmente nulos ($p < 0.001$). Esse resultado rejeita categoricamente a premissa de que a correlação entre os ativos seja estática ao longo do tempo. A análise visual da série temporal extraída do modelo ilustra perfeitamente essa descoberta: a dependência entre a NVIDIA e a AMD oscila violentamente entre patamares próximos a 0.20 e picos superiores a 0.80. Essa flutuação reflete a alternância do mercado entre momentos de choques idiossincráticos (onde cada empresa reage aos seus próprios fundamentos e balanços) e períodos de emoção ou pânico generalizado no setor de Inteligência Artificial, onde o mercado negocia os ativos em bloco, gerando um forte efeito contágio.
+
+
+# Modelagem de risco GARCH-EVT
+
+Embora a modelagem DCC-GARCH com distribuição t-Student tenha capturado a dinâmica temporal da volatilidade e a presença de caudas pesadas, modelos da família GARCH tentam ajustar toda a distribuição de probabilidade simultaneamente (o centro e as caudas). Quando o foco do estudo é o risco catastrófico, precisamos de uma ferramenta matemática que atue com maior precisão para os eventos extremos. Para isso, utilizamos a Teoria dos Valores Extremos (EVT).
+A aplicação clássica da EVT exige que os dados sejam independentes e identicamente distribuídos (i.i.d.). Como demonstrado na análise exploratória, os retornos brutos da NVIDIA e da AMD violam frontalmente essa premissa devido à forte presença de agrupamentos de volatilidade. Aplicar a EVT diretamente aos retornos brutos é um erro metodológico comum que gera estimativas de risco enviesadas, pois ignora o fato de que um grande choque hoje aumenta a probabilidade de um grande choque amanhã. Para contornar esse problema, adotamos a abordagem em dois estágios. O modelo DCC-GARCH atua inicialmente como um "filtro" para remover a dependência temporal da variância. Extraímos os resíduos padronizados ($z_{i,t}$) do modelo, dividindo os resíduos brutos pelo desvio padrão condicional estimado para o dia:$$z_{i,t} = \frac{\epsilon_{i,t}}{\sqrt{h_{i,t}}}$$Por construção, esses resíduos padronizados são puramente estocásticos (aproximadamente i.i.d.), livres da memória de volatilidade. É estritamente sobre esta série limpa que a Teoria dos Valores Extremos é aplicada.
+
+```{r}
+
+raw_resid <- coredata(residuals(fit_dcc)) 
+cond_vol  <- coredata(sigma(fit_dcc))     
+
+std_resid <- raw_resid / cond_vol
+
+
+dates_dcc <- index(sigma(fit_dcc)) 
+std_resid_xts <- xts(std_resid, order.by = dates_dcc)
+
+z_amd   <- std_resid[, 2] 
+sig_amd <- cond_vol[, 2]  
+
+# --- 3. Prepare Data for EVT (Losses) ---
+# We focus on the left tail (negative returns), so we flip sign
+loss_z_amd <- -z_amd  
+
+# Threshold Selection (90% quantile of the losses)
+threshold <- quantile(loss_z_amd, 0.90) 
+```
+
+
+```{r}
+# --- 4. Fit GPD (Extreme Value Theory) ---
+# Fit only on the excesses (values > threshold)
+gpd_fit <- gpdFit(loss_z_amd, u = threshold, type = "mle")
+
+# --- 5. Calculate Dynamic VaR ---
+# Parameters from the fit
+xi_hat   <- as.numeric(gpd_fit@fit$par.ests["xi"])
+beta_hat <- as.numeric(gpd_fit@fit$par.ests["beta"])
+
+# Sample size stats
+# N_u = Number of points in the tail (exceedances)
+# n   = Total number of days
+excess_z <- loss_z_amd[loss_z_amd > threshold]
+N_u <- length(excess_z) 
+n   <- length(loss_z_amd)                 
+p   <- 0.01                               # Target Risk (1%)
+
+# Analytical Quantile Formula (McNeil, Frey, Embrechts)
+# This calculates "How bad is a 1% shock in the standardized world?"
+term1 <- (n / N_u) * p
+q_evt <- threshold + (beta_hat / xi_hat) * ( term1^(-xi_hat) - 1 )
+
+# Calculate Final Dynamic VaR
+# VaR_t = Volatility_t * EVT_Quantile
+VaR_99_AMD <- sig_amd * q_evt
+
+```
+
+
+```{r}
+# --- 6. Visualization ---
+# Plot Returns vs The Risk Limit
+# We plot -VaR because it represents a downside limit
+VaR_xts <- xts(-VaR_99_AMD, order.by = dates_dcc)
+
+plot(as.xts(data_rtn$AMD), col="gray", main="AMD Returns vs EVT-GARCH VaR (99%)",
+     ylab = "Log-Returns", minor.ticks=FALSE)
+lines(VaR_xts, col="red", lwd=1.5)
+addLegend("topleft", legend.names = c("AMD Returns", "VaR 99% (EVT)"), 
+          col = c("gray", "red"), lty = 1, bty = "n")
+
+```
+
+O gráfico ilustra a eficácia do modelo híbrido GARCH-EVT ao sobrepor os log-retornos diários da AMD à estimativa do Value at Risk (VaR) Dinâmico a 99% de confiança. Diferente de abordagens estáticas, a linha de risco (em vermelho) demonstra alta responsividade à volatilidade do mercado: ela se contrai em períodos de calmaria para liberar margem e aprofunda-se agudamente durante choques de estresse, como os mergulhos próximos a -20% observados entre o final de 2025 e o início de 2026. Essa capacidade de adaptação imediata é garantida pelo componente GARCH, enquanto a profundidade da proteção contra quedas catastróficas (cisnes negros) é calibrada perfeitamente pela Teoria dos Valores Extremos (EVT).
+
+# Otimização de portfólio
+
+```{r}
+# --- STEP 5: PORTFOLIO OPTIMIZATION (MINIMUM VARIANCE) ---
+# We calculate the optimal weight to hold in NVDA to minimize risk.
+
+# Extract Covariance Matrices
+H <- rcov(fit_dcc) # Array [2, 2, T]
+
+# Variance of NVDA (1,1), AMD (2,2) and Covariance (1,2)
+var_nvda <- H[1, 1, ]
+var_amd <- H[2, 2, ]
+cov_xy  <- H[1, 2, ]
+
+# 1. Calculate the Optimal Weights (Your existing code)
+w_nvda <- (var_amd - cov_xy) / (var_nvda + var_amd - 2*cov_xy)
+w_nvda <- pmax(0, pmin(1, w_nvda)) # Clip between 0 and 1
+
+# 2. Match the Dates Correctly
+# The weights correspond to the END of the series.
+# We take the last N dates from data_rtn, where N is the length of w_nvda.
+correct_dates <- tail(index(data_rtn), length(w_nvda))
+
+# 3. Create the XTS object with the aligned dates
+w_nvda_xts <- xts(w_nvda, order.by = correct_dates)
+
+# 4. Plot
+plot(w_nvda_xts, main = "Optimal Weight: NVIDIA (Min. Variance Portfolio)", 
+     ylim = c(0, 1), col = "darkgreen", ylab = "Weight %")
+lines(xts(rep(0.5, length(correct_dates)), order.by = correct_dates), 
+      col = "red", lty = 2, lwd = 1.5)
+
+```
+
+A etapa culminante deste estudo consiste em utilizar as estimativas de risco dinâmico para responder à principal questão de alocação de ativos: qual deve ser a proporção ideal de capital investido na NVIDIA e na AMD para minimizar o risco total do portfólio? A abordagem tradicional de Markowitz (1952) para a construção da Fronteira Eficiente assume que as variâncias e covariâncias são estáticas ao longo do tempo.
+Contudo, como provado pelas etapas anteriores, o risco e a correlação deste duopólio tecnológico variam drasticamente. Portanto, implementamos uma Otimização Dinâmica de Portfólio, atualizando os pesos da carteira diariamente com base na Matriz de Covariância Condicional ($H_t$) extraída do modelo DCC-GARCH. 
+Para um portfólio composto por dois ativos com o objetivo de Variância Global Mínima (Global Minimum Variance Portfolio - GMVP), o peso ideal a ser alocado no ativo $i$ (neste caso, NVIDIA) no instante $t$ é dado por:$$w_{\text{NVDA}, t} = \frac{h_{\text{AMD}, t} - h_{\text{NVDA,AMD}, t}}{h_{\text{NVDA}, t} + h_{\text{AMD}, t} - 2h_{\text{NVDA,AMD}, t}}$$Onde:$h_{\text{NVDA}, t}$ e $h_{\text{AMD}, t}$ são as variâncias condicionais diárias da NVIDIA e da AMD, respectivamente.
+$h_{\text{NVDA,AMD}, t}$ é a covariância condicional diária entre as duas empresas.O peso do segundo ativo é simplesmente o complemento financeiro: $w_{\text{AMD}, t} = 1 - w_{\text{NVDA}, t}$.
+Para refletir restrições operacionais comuns enfrentadas por fundos de investimento tradicionais, impusemos uma restrição long-only (peso estritamente entre 0 e 1). Isso impede posições vendidas a descoberto e o uso de alavancagem financeira, garantindo que a soma dos pesos seja sempre exatamente 100% do capital disponível.
+
+O gráfico resultante ilustra a evolução do peso ideal da NVIDIA (linha verde) em contraste com uma estratégia ingênua de alocação fixa em 50/50 (linha vermelha tracejada). Fica evidente que a alocação de variância mínima raramente estaciona no meio a meio. Em períodos onde a AMD apresenta picos de volatilidade idiossincrática ou o modelo EVT sinaliza alto risco de cauda, o algoritmo de otimização automaticamente drena o capital da AMD e sobrepondera a NVIDIA (peso acima de 0.5), buscando "refúgio" no ativo de menor instabilidade relativa daquele momento. Essa gestão ativa, guiada puramente pela econometria de alta frequência do GARCH, protege o investidor das bruscas oscilações de risco que uma carteira estática seria incapaz de evitar.
+
+# Backtesting
+
+O backtesting realizado para um horizonte de 20 dias permite confrontar as previsões do modelo Vetor Autorregressivo (VAR) com a realidade observada nos preços da NVIDIA e da AMD.
+
+```{r}
+
+zt <- as.matrix(data_rtn)    # Transforma os retornos em matriz
+n_total <- nrow(zt)          # Pega o número total de dias
+n_test <- 20                 # Define que o backtest será de 20 dias
+# -------------------------------
+
+n_train <- n_total - n_test
+zt_train <- zt[1:n_train, ]
+zt_test <- zt[(n_train + 1):n_total, ]
+
+# 2. Re-fit VAR using MTS explicitly
+# We use 'MTS::VAR' to avoid conflict with the 'vars' package
+m_backtest <- MTS::VAR(zt_train, p = 1) 
+
+# 3. Predict
+pred <- VARpred(m_backtest, h = n_test)
+
+# 4. Get the LAST observed price from training set (Automated)
+p0_nvda <- as.numeric(tail(Ad(NVDA)[1:n_train], 1))
+
+# 5. Project Prices
+pred_log_ret <- pred$pred[, 1] # NVDA predicted returns
+path_pred <- p0_nvda * exp(cumsum(pred_log_ret))
+
+# 6. Actual Prices
+real_log_ret <- zt_test[, 1]
+path_real <- p0_nvda * exp(cumsum(real_log_ret))
+
+# 7. Error Metrics & Plot
+rmse <- sqrt(mean((path_real - path_pred)^2))
+plot(1:n_test, path_real, type = "b", col = "black", pch = 19,
+     ylim = range(c(path_real, path_pred)),
+     main = paste("Backtest NVIDIA: 20 Days (RMSE:", round(rmse, 2), ")"),
+     ylab = "Price (USD)", xlab = "Days Forward")
+lines(1:n_test, path_pred, type = "b", col = "blue", pch = 18)
+legend("topleft", legend = c("Real Price", "VAR Forecast"), 
+       col = c("black", "blue"), lty = 1, pch = c(19, 18))
+
+
+```
+
+No caso da NVIDIA, o modelo apresentou um RMSE (Root Mean Squared Error) de 7.56. A linha de previsão (azul) capturou corretamente a tendência de alta inicial, embora a volatilidade real do mercado tenha gerado um recuo acentuado por volta do 10º dia que não foi antecipado pelo componente determinístico do modelo. A convergência final sugere que, apesar dos ruídos diários, o modelo mantém a direção estrutural do ativo.
+
+```{r}
+
+# --- BACKTEST FOR AMD ---
+
+# 1. Reuse the Training/Test Split from before
+# (We don't need to re-split, just re-reference the correct column)
+
+# 2. Get the LAST observed price for AMD from the training set
+p0_amd <- as.numeric(tail(Ad(AMD)[1:n_train], 1))
+
+# 3. Project Prices for AMD (Column 2)
+# pred$pred is a matrix where Column 1 is NVDA, Column 2 is AMD
+pred_log_ret_amd <- pred$pred[, 2] 
+path_pred_amd <- p0_amd * exp(cumsum(pred_log_ret_amd))
+
+# 4. Actual Prices for AMD
+real_log_ret_amd <- zt_test[, 2]
+path_real_amd <- p0_amd * exp(cumsum(real_log_ret_amd))
+
+# 5. Calculate RMSE for AMD
+rmse_amd <- sqrt(mean((path_real_amd - path_pred_amd)^2))
+
+# 6. Plot AMD Backtest
+plot(1:n_test, path_real_amd, type = "b", col = "black", pch = 19,
+     ylim = range(c(path_real_amd, path_pred_amd)),
+     main = paste("Backtest AMD: 20 Days (RMSE:", round(rmse_amd, 2), ")"),
+     ylab = "Price (USD)", xlab = "Days Forward")
+lines(1:n_test, path_pred_amd, type = "b", col = "darkred", pch = 18)
+legend("topleft", legend = c("Real Price", "VAR Forecast"), 
+       col = c("black", "darkred"), lty = 1, pch = c(19, 18))
+
+```
+
+Para a AMD, o RMSE foi significativamente maior (35.53), refletindo um descolamento mais acentuado. Enquanto o modelo previa uma trajetória de estabilidade com leve viés de alta (linha grená), a ação sofreu uma queda abrupta logo após o 5º dia, recuperando-se apenas parcialmente.
+
+
+Em suma, o mercado de semicondutores oferece prêmios de risco altíssimos, mas cobra o preço através de heterocedasticidade severa e eventos extremos frequentes, principalmente no contexto volátil ocasionado pelas tensões geopoliticas relacionadas aos maiores produtores de semicondutores e pela demanda atual dos produtos dessas empresas para alimentar o boom atual da inteligencia artificial. O sucesso na alocação e na gestão de risco desses ativos exige o abandono de premissas estáticas em favor de modelos dinâmicos híbridos, capazes de respeitar a não-linearidade e a turbulência intrínsecas ao setor tecnológico.
+
+
+
